@@ -18,12 +18,20 @@ import {
   type ModelScore,
   type PressureFit,
 } from './formula'
-import { parsePressureLine, samplesFromPacket, samplesInWindow, takePackets, windowStats, type PressureSample } from './signal'
+import { BREATH_NOTIFY, BREATH_SERVICE, parseBreathNotify, parsePressureLine, samplesFromPacket, samplesInWindow, takePackets, windowStats, type PressureSample } from './signal'
 
 const SENSORS = [
   { id: 'asm95d', label: 'ASM95D-010' },
   { id: 'sdp800', label: 'SDP800' },
+  { id: 'bt-asm95d', label: 'ASM95D BreathTrainer' },
+  { id: 'bt-hbp', label: 'HBP5003D BreathTrainer' },
 ]
+
+function breathChannel(sensorId: string): 'asm' | 'hbp' | null {
+  if (sensorId === 'bt-asm95d') return 'asm'
+  if (sensorId === 'bt-hbp') return 'hbp'
+  return null
+}
 const SYRINGE_ML = 500
 const SYRINGE_LITERS = SYRINGE_ML / 1000
 const SETTLE_MS = 5_000
@@ -48,6 +56,25 @@ type SerialPortLike = {
 type SerialController = {
   getPorts: () => Promise<SerialPortLike[]>
   requestPort: () => Promise<SerialPortLike>
+}
+
+type BreathCharacteristic = {
+  startNotifications: () => Promise<unknown>
+  stopNotifications: () => Promise<unknown>
+  addEventListener: (type: string, listener: (event: Event) => void) => void
+  removeEventListener: (type: string, listener: (event: Event) => void) => void
+}
+
+type BluetoothController = {
+  requestDevice: (options: { filters: { name: string }[]; optionalServices: string[] }) => Promise<{
+    gatt?: {
+      connect: () => Promise<{
+        getPrimaryService: (uuid: string) => Promise<{ getCharacteristic: (uuid: string) => Promise<BreathCharacteristic> }>
+      }>
+      disconnect: () => void
+    } | null
+    addEventListener: (type: string, listener: () => void) => void
+  }>
 }
 
 type Direction = 'positive' | 'negative'
@@ -644,6 +671,7 @@ export function SensorComparePage() {
   const nextId = useRef(1)
   const rxBytesRef = useRef(0)
   const lastRawRef = useRef('')
+  const linkKindRef = useRef<'serial' | 'ble' | null>(null)
 
   const [sensorId, setSensorId] = useState(SENSORS[0].id)
   const [sensorCode, setSensorCode] = useState('')
@@ -673,6 +701,13 @@ export function SensorComparePage() {
   metaRef.current = { sensorId, sensorCode, osr, direction, purpose }
   const limitsRef = useRef(limits)
   limitsRef.current = limits
+
+  useEffect(() => {
+    liveSamplesRef.current = []
+    setLive([])
+    setLastRaw('')
+    lastRawRef.current = ''
+  }, [sensorId])
 
   useEffect(() => {
     const stored = loadRuns()
@@ -812,7 +847,89 @@ export function SensorComparePage() {
     }, 200)
   }
 
-  async function ensureConnected() {
+  function acceptSample(pressurePa: number, tempC: number | null) {
+    const sample = { t: performance.now(), pressurePa, tempC }
+    const cutoff = sample.t - 20_000
+    const live = liveSamplesRef.current
+    live.push(sample)
+    if (live.length > 2500) liveSamplesRef.current = live.filter((item) => item.t >= cutoff)
+    if (capturingRef.current) captureRef.current.push(sample)
+    onAutoSampleRef.current(sample)
+  }
+
+  function closeLink() {
+    closePortRef.current()
+    closePortRef.current = () => {}
+    linkKindRef.current = null
+  }
+
+  async function ensureLink() {
+    const want = breathChannel(metaRef.current.sensorId) ? 'ble' : 'serial'
+    if (readingRef.current && linkKindRef.current === want) return
+    if (readingRef.current) closeLink()
+    if (want === 'ble') await ensureBle()
+    else await ensureSerial()
+  }
+
+  async function ensureBle() {
+    const bluetooth = (navigator as Navigator & { bluetooth?: BluetoothController }).bluetooth
+    if (!bluetooth) throw new Error('这个浏览器没有 Web Bluetooth，请用 Chrome 打开')
+    const device = await bluetooth.requestDevice({
+      filters: [{ name: 'BreathTrainer' }],
+      optionalServices: [BREATH_SERVICE],
+    })
+    const gatt = device.gatt
+    if (!gatt) throw new Error('BreathTrainer 没有打开 GATT')
+    const server = await gatt.connect()
+    const service = await server.getPrimaryService(BREATH_SERVICE)
+    const characteristic = await service.getCharacteristic(BREATH_NOTIFY)
+    const onValue = (event: Event) => {
+      const view = (event.target as { value?: DataView } | null)?.value
+      if (!view || !readingRef.current) return
+      const bytes = new Uint8Array(view.byteLength)
+      for (let index = 0; index < view.byteLength; index += 1) bytes[index] = view.getUint8(index)
+      rxBytesRef.current += bytes.length
+      const parsed = parseBreathNotify(bytes)
+      const channel = breathChannel(metaRef.current.sensorId)
+      if (!parsed || !channel) {
+        lastRawRef.current = Array.from(bytes.slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join(' ')
+        return
+      }
+      lastRawRef.current = `ASM ${parsed.asmPa.toFixed(3)} Pa · HBP ${parsed.hbpPa.toFixed(3)} Pa`
+      acceptSample(channel === 'hbp' ? parsed.hbpPa : parsed.asmPa, null)
+    }
+    characteristic.addEventListener('characteristicvaluechanged', onValue)
+    readingRef.current = true
+    linkKindRef.current = 'ble'
+    await characteristic.startNotifications()
+    setConnected(true)
+    const stop = () => {
+      readingRef.current = false
+      capturingRef.current = false
+      characteristic.removeEventListener('characteristicvaluechanged', onValue)
+      characteristic.stopNotifications().catch(() => {})
+      gatt.disconnect()
+      linkKindRef.current = null
+      setConnected(false)
+    }
+    closePortRef.current = stop
+    device.addEventListener('gattserverdisconnected', () => {
+      if (!readingRef.current) return
+      stop()
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      timerRef.current = null
+      setListening(false)
+      setSecondsLeft(null)
+      strokePaceRef.current = null
+      setStrokePace(null)
+      armedRef.current = false
+      pushingRef.current = false
+      setAutoPhase('idle')
+      setError('蓝牙断开了')
+    })
+  }
+
+  async function ensureSerial() {
     if (readingRef.current) return
     const serial = (navigator as Navigator & { serial?: SerialController }).serial
     if (!serial) throw new Error('这个浏览器没有 Web Serial，请用 Chrome 打开')
@@ -822,26 +939,19 @@ export function SensorComparePage() {
     const reader = port.readable?.getReader()
     if (!reader) throw new Error('串口没有可读数据')
     readingRef.current = true
+    linkKindRef.current = 'serial'
     setConnected(true)
     closePortRef.current = () => {
       readingRef.current = false
       capturingRef.current = false
       reader.cancel().catch(() => {})
       port.close().catch(() => {})
+      linkKindRef.current = null
       setConnected(false)
     }
     const decoder = new TextDecoder()
     let pending = ''
     const binary: number[] = []
-    const accept = (pressurePa: number, tempC: number | null) => {
-      const sample = { t: performance.now(), pressurePa, tempC }
-      const cutoff = sample.t - 20_000
-      const live = liveSamplesRef.current
-      live.push(sample)
-      if (live.length > 2500) liveSamplesRef.current = live.filter((item) => item.t >= cutoff)
-      if (capturingRef.current) captureRef.current.push(sample)
-      onAutoSampleRef.current(sample)
-    }
     void (async () => {
       try {
         while (readingRef.current) {
@@ -853,7 +963,7 @@ export function SensorComparePage() {
           if (binary.length > 8000) binary.splice(0, binary.length - 4000)
           for (const packet of takePackets(binary)) {
             const parsed = samplesFromPacket(packet)
-            if (parsed) accept(parsed.pressurePa, parsed.tempC)
+            if (parsed) acceptSample(parsed.pressurePa, parsed.tempC)
           }
           pending += decoder.decode(value, { stream: true })
           if (pending.length > 4000) pending = pending.slice(-2000)
@@ -863,7 +973,7 @@ export function SensorComparePage() {
             pending = pending.slice(newline + 1)
             const parsed = parsePressureLine(line)
             if (line.trim()) lastRawRef.current = line.trim().slice(0, 80)
-            if (parsed) accept(parsed.pressurePa, parsed.tempC)
+            if (parsed) acceptSample(parsed.pressurePa, parsed.tempC)
             newline = pending.indexOf('\n')
           }
           const tail = pending.replace(/[^\x20-\x7e]/g, '').trim()
@@ -979,7 +1089,7 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureConnected()
+      await ensureLink()
       if (capturingRef.current) finish(false)
       strokeBaselineRef.current = zeroRef.current
       strokePaceRef.current = selectedPace
@@ -1135,7 +1245,7 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureConnected()
+      await ensureLink()
       if (capturingRef.current) finish(false)
       armedRef.current = false
       pushingRef.current = false
@@ -1185,7 +1295,7 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureConnected()
+      await ensureLink()
       if (capturingRef.current) finish(false)
       beginCapture(flow)
     } catch (reason) {
@@ -1342,8 +1452,8 @@ export function SensorComparePage() {
     <div className="debug-shell sensor-compare">
       <header>
         <div>
-          <h1>串口压强</h1>
-          <p>开发板现在接的是 ASM95D-010，量程 ±10 inH2O（约 ±2491 Pa）。SDP800 仍可对照。串口保持连接，标定和验证、正负差压分开拟合。</p>
+          <h1>压强标定</h1>
+          <p>BreathTrainer 同时给出 ASM95D 流量压差和 HBP5003D 口气压差。开发板串口仍是 ASM95D-010，SDP800 可对照。标定和验证、正负差压分开拟合。</p>
         </div>
         <a href="#/">返回训练台</a>
       </header>
@@ -1457,7 +1567,7 @@ export function SensorComparePage() {
               <span className="meta">{typedFlow === 0 ? '这段读数是噪声' : '采样'}</span>
               <b>{format(liveStats?.stdPa, 3)} <span>Pa 标准差</span></b>
               <p className="meta">{format(liveStats?.hz, 1)} Hz · {live.length} 点</p>
-              <p className="meta">{connected ? `已收 ${rxBytes} 字节` : '串口还没打开'}{lastRaw ? ` · ${lastRaw}` : connected && rxBytes === 0 ? ' · 板上没有发出数据' : ''}</p>
+              <p className="meta">{connected ? `已收 ${rxBytes} 字节` : breathChannel(sensorId) ? '蓝牙还没连接' : '串口还没打开'}{lastRaw ? ` · ${lastRaw}` : connected && rxBytes === 0 ? ' · 还没有数据' : ''}</p>
             </div>
           </section>
           <section>

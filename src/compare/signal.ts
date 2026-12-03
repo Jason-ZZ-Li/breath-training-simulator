@@ -19,6 +19,16 @@ const SDP_LINE = /^(\d+),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s*$/
 const PRESSURE_TEMP_LINE = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s*$/
 const SKETCH_LINE = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),-?\d+,-?\d+,(?:ok|crc)\s*$/i
 export const ASM95D_FULL_SCALE_PA = 10 * 249.0889
+export const BREATH_SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb'
+export const BREATH_NOTIFY = '0000fff2-0000-1000-8000-00805f9b34fb'
+
+export type BreathPressures = {
+  asmPa: number
+  hbpPa: number
+  asmOk: boolean
+  hbpOk: boolean
+  encoding: 'mpa' | 'pa'
+}
 
 export function parseSdpLine(line: string): { deviceMs: number; pressurePa: number; tempC: number } | null {
   const match = SDP_LINE.exec(line.trim())
@@ -44,6 +54,34 @@ export function parsePressureLine(line: string): { pressurePa: number; tempC: nu
 
 function signed16(value: number) {
   return value < 0x8000 ? value : value - 0x10000
+}
+
+function signed32(b0: number, b1: number, b2: number, b3: number) {
+  const value = (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0)
+  return value > 0x7fffffff ? value - 0x100000000 : value
+}
+
+export function parseBreathNotify(frame: Uint8Array): BreathPressures | null {
+  if (frame.length < 4 || frame[0] !== 0xfb) return null
+  const count = frame[1]
+  if (count < 2 || frame.length < 2 + count) return null
+  let sum = 0
+  for (let i = 2; i < 1 + count; i += 1) sum = (sum + frame[i]) & 0xff
+  if (((0 - sum) & 0xff) !== frame[1 + count]) return null
+  if (frame[2] !== 0x09) return null
+  const payload = frame.subarray(3, 1 + count)
+  if (payload.length < 10) return null
+  const flags = payload[0]
+  const production = payload[1] === 0 && payload[2] === 0 && payload[7] === payload[3] && payload[8] === payload[4] && payload[9] === 0xff
+  const asmPa = production ? signed16((payload[3] << 8) | payload[4]) : signed32(payload[1], payload[2], payload[3], payload[4]) / 1000
+  const hbpPa = production ? signed16((payload[5] << 8) | payload[6]) : signed32(payload[5], payload[6], payload[7], payload[8]) / 1000
+  return {
+    asmPa,
+    hbpPa,
+    asmOk: (flags & 0x02) !== 0,
+    hbpOk: (flags & 0x04) !== 0,
+    encoding: production ? 'pa' : 'mpa',
+  }
 }
 
 export function samplesFromPacket(packet: number[]): { pressurePa: number; tempC: number | null } | null {

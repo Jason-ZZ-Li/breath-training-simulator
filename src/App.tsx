@@ -4082,7 +4082,7 @@ function App() {
           <span className="mode-badge">阶段一 · 放松训练 V1.0</span>
           <span className="session-id">会话 / {String(logId.current).padStart(4, '0')}</span>
           <StateTag value={linkState} />
-          <button type="button" onClick={() => { window.location.hash = '/compare' }}>ASM95D 串口</button>
+          <button type="button" onClick={() => { window.location.hash = '/compare' }}>传感器标定</button>
           <button onClick={resetAll}><Icon name="refresh" />重置状态</button>
         </div>
       </header>

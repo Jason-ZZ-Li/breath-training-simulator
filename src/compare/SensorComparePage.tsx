@@ -27,14 +27,16 @@ const RECORD_LABEL: Record<Lane, string> = {
   asm: '蓝牙 ASM95D',
   hbp: '蓝牙 HBP5003D',
 }
+const DISPLAY_LABEL: Record<Lane, string> = {
+  serial: '串口 ASM95D-010',
+  asm: '蓝牙 ASM95D',
+  hbp: '蓝牙 HBP5003D',
+}
 
 function emptyLanes(): Record<Lane, PressureSample[]> {
   return { serial: [], asm: [], hbp: [] }
 }
 
-function activeLabel(id: 'serial' | 'ble') {
-  return id === 'ble' ? RECORD_LABEL.asm : RECORD_LABEL.serial
-}
 const SYRINGE_ML = 500
 const SYRINGE_LITERS = SYRINGE_ML / 1000
 const SETTLE_MS = 5_000
@@ -680,7 +682,7 @@ export function SensorComparePage() {
   const rxBytesRef = useRef(0)
   const lastRawRef = useRef('')
 
-  const [sensorId, setSensorId] = useState<'serial' | 'ble'>('serial')
+  const [sensorId, setSensorId] = useState<Lane>('serial')
   const [serialOn, setSerialOn] = useState(false)
   const [bleOn, setBleOn] = useState(false)
   const [sensorCode, setSensorCode] = useState('')
@@ -724,7 +726,7 @@ export function SensorComparePage() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = performance.now()
-      setLive(laneLiveRef.current[metaRef.current.sensorId === 'ble' ? 'asm' : 'serial'].slice())
+      setLive(laneLiveRef.current[metaRef.current.sensorId].slice())
       setSerialLive(laneLiveRef.current.serial.slice())
       setAsmLive(laneLiveRef.current.asm.slice())
       setHbpLive(laneLiveRef.current.hbp.slice())
@@ -736,6 +738,7 @@ export function SensorComparePage() {
       const series = [
         { color: '#16806e', points: samplesInWindow(laneLiveRef.current.serial, now, WINDOW_MS) },
         { color: '#2f6fde', points: samplesInWindow(laneLiveRef.current.asm, now, WINDOW_MS) },
+        { color: '#c47b2b', points: samplesInWindow(laneLiveRef.current.hbp, now, WINDOW_MS) },
       ]
       const context = canvas.getContext('2d')
       if (!context) return
@@ -866,7 +869,7 @@ export function SensorComparePage() {
   }
 
   function viewLane(): Lane {
-    return metaRef.current.sensorId === 'ble' ? 'asm' : 'serial'
+    return metaRef.current.sensorId
   }
 
   function acceptSample(lane: Lane, pressurePa: number, tempC: number | null) {
@@ -885,8 +888,8 @@ export function SensorComparePage() {
   }
 
   async function ensureSelected() {
-    if (metaRef.current.sensorId === 'ble') await ensureBle()
-    else await ensureSerial()
+    if (metaRef.current.sensorId === 'serial') await ensureSerial()
+    else await ensureBle()
   }
 
   async function ensureBle() {
@@ -934,7 +937,7 @@ export function SensorComparePage() {
     device.addEventListener('gattserverdisconnected', () => {
       if (!bleOpenRef.current) return
       stop()
-      if (metaRef.current.sensorId === 'ble' && (capturingRef.current || armedRef.current || pushingRef.current)) {
+      if (metaRef.current.sensorId !== 'serial' && (capturingRef.current || armedRef.current || pushingRef.current)) {
         if (timerRef.current) window.clearInterval(timerRef.current)
         timerRef.current = null
         setListening(false)
@@ -1050,7 +1053,7 @@ export function SensorComparePage() {
     const meta = metaRef.current
     return {
       id: nextId.current,
-      sensorLabel: extra.sensorLabel ?? (meta.sensorId === 'ble' ? RECORD_LABEL.asm : RECORD_LABEL.serial),
+      sensorLabel: extra.sensorLabel ?? RECORD_LABEL[meta.sensorId],
       sensorCode: meta.sensorCode,
       osr: meta.osr,
       direction: meta.direction,
@@ -1176,7 +1179,7 @@ export function SensorComparePage() {
       note: `零点锁定，三次积分都按 ${SYRINGE_ML} ml 求平方系数。三次 a 的差异 ${spread === null ? '—' : `${spread.toFixed(1)}%`}。${restMean === null ? '零点来自检测。' : '零点用最近一次静止。'} 靠近零点、小于 3 倍噪声的压强不积分。`,
       rows: rowsFrom(fit, ready, null),
       kind: 'syringe',
-      sensorLabel: activeLabel(meta.sensorId),
+      sensorLabel: RECORD_LABEL[meta.sensorId],
       direction: meta.direction,
     })
   }
@@ -1308,7 +1311,7 @@ export function SensorComparePage() {
   }
 
   function generateSyringe() {
-    const sensor = { label: activeLabel(sensorId) }
+    const sensor = { label: RECORD_LABEL[sensorId] }
     const mine = runs.filter((run) => run.sensorLabel === sensor.label && (run.direction ?? 'positive') === direction && run.pace && isComplete(run) && !isVerify(run))
     const strokes = PACES.map((pace) => [...mine].reverse().find((run) => run.pace === pace.id) ?? null)
     if (strokes.some((stroke) => !stroke)) {
@@ -1350,7 +1353,7 @@ export function SensorComparePage() {
   }
 
   function generate() {
-    const sensor = { label: activeLabel(sensorId) }
+    const sensor = { label: RECORD_LABEL[sensorId] }
     const view = buildGenerated(runs, latestId, sensor.label, direction)
     if (!view.scores.length) {
       setError('当前传感器这个方向还没有完整的标定流速点')
@@ -1398,7 +1401,7 @@ export function SensorComparePage() {
       setError('先点生成，有公式之后才能验证')
       return
     }
-    const sensor = { label: activeLabel(sensorId) }
+    const sensor = { label: RECORD_LABEL[sensorId] }
     const reserved = runs.filter((run) => run.sensorLabel === sensor.label && (run.direction ?? 'positive') === direction && isVerify(run) && run.flow !== 0 && isComplete(run) && Number.isFinite(run.meanPa))
     if (!reserved.length) {
       setError('没有独立验证点。采集前把用途改成验证。')
@@ -1457,7 +1460,7 @@ export function SensorComparePage() {
   const asmLast = asmLive[asmLive.length - 1]
   const hbpLast = hbpLive[hbpLive.length - 1]
   const typedFlow = flowText.trim() === '' ? null : Number(flowText)
-  const activeSensor = { label: activeLabel(sensorId) }
+  const activeSensor = { label: RECORD_LABEL[sensorId] }
   const canVerify = runs.some((run) => run.sensorLabel === activeSensor.label && (run.direction ?? 'positive') === direction && isVerify(run) && run.flow !== 0 && isComplete(run))
   const coefficientRows = runs.filter((run) => run.pace && isComplete(run) && run.sensorLabel === activeSensor.label && (run.direction ?? 'positive') === direction).map((run) => {
     const zero = run.baselinePa ?? zeroPa ?? run.meanPa
@@ -1500,7 +1503,7 @@ export function SensorComparePage() {
       <header>
         <div>
           <h1>压强标定</h1>
-          <p>两台设备同时读。串口是开发板上的 ASM95D-010。蓝牙是 BreathTrainer，里面有 ASM95D 流量压差和 HBP5003D 口气压差。同一次确认会把已经连上的设备都存下来。</p>
+          <p>在「传感器」里选当前要标定的那一只。串口是开发板上的 ASM95D-010。蓝牙 BreathTrainer 里有 ASM95D 和 HBP5003D，两只都能选。两台设备可以同时连着，同一次确认会把已经连上的都存下来。</p>
         </div>
         <a href="#/">返回训练台</a>
       </header>
@@ -1510,9 +1513,8 @@ export function SensorComparePage() {
             <div className="command">
               <label>
                 传感器
-                <select value={sensorId} onChange={(event) => setSensorId(event.target.value as 'serial' | 'ble')}>
-                  <option value="serial">串口</option>
-                  <option value="ble">蓝牙</option>
+                <select value={sensorId} onChange={(event) => setSensorId(event.target.value as Lane)}>
+                  {LANES.map((lane) => <option key={lane} value={lane}>{DISPLAY_LABEL[lane]}</option>)}
                 </select>
               </label>
               <label>
@@ -1609,23 +1611,29 @@ export function SensorComparePage() {
             ) : null}
           </section>
           <section className="readout">
-            <div>
-              <span className="meta">串口 ASM95D</span>
+            <button type="button" className={sensorId === 'serial' ? 'lane on' : 'lane'} onClick={() => setSensorId('serial')}>
+              <span className="meta">串口 ASM95D-010</span>
               <b>{format(serialLast?.pressurePa, 3)} <span>Pa</span></b>
-              <p className="meta">{serialOn ? '已连接' : '未连接'} · {format(serialStats?.hz, 1)} Hz · 标准差 {format(serialStats?.stdPa, 3)} Pa</p>
-            </div>
-            <div>
+              <p className="meta">{serialOn ? '已连接' : '未连接'} · {format(serialStats?.hz, 1)} Hz</p>
+            </button>
+            <button type="button" className={sensorId === 'asm' ? 'lane on' : 'lane'} onClick={() => setSensorId('asm')}>
               <span className="meta">蓝牙 ASM95D</span>
               <b>{format(asmLast?.pressurePa, 3)} <span>Pa</span></b>
-              <p className="meta">HBP5003D {format(hbpLast?.pressurePa, 3)} Pa · {bleOn ? '已连接' : '未连接'}</p>
-              <p className="meta">{lastRaw}</p>
-            </div>
+              <p className="meta">{bleOn ? '已连接' : '未连接'}</p>
+            </button>
+            <button type="button" className={sensorId === 'hbp' ? 'lane on' : 'lane'} onClick={() => setSensorId('hbp')}>
+              <span className="meta">蓝牙 HBP5003D</span>
+              <b>{format(hbpLast?.pressurePa, 3)} <span>Pa</span></b>
+              <p className="meta">{bleOn ? '已连接' : '未连接'}</p>
+            </button>
           </section>
+          {lastRaw ? <p className="meta">{lastRaw}</p> : null}
           <section>
             <h2>这次的压强</h2>
             <div className="legend">
-              <span><span className="swatch" style={{ background: '#16806e' }} />串口</span>
+              <span><span className="swatch" style={{ background: '#16806e' }} />串口 ASM95D-010</span>
               <span><span className="swatch" style={{ background: '#2f6fde' }} />蓝牙 ASM95D</span>
+              <span><span className="swatch" style={{ background: '#c47b2b' }} />蓝牙 HBP5003D</span>
             </div>
             <canvas ref={liveCanvasRef} />
           </section>

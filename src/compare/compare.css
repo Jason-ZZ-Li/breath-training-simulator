@@ -125,8 +125,23 @@
 
 .readout {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+
+.readout .lane {
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  padding: 10px;
+  cursor: pointer;
+}
+
+.readout .lane.on {
+  border-color: #16806e;
+  background: #f3faf7;
 }
 
 .readout b {

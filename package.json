@@ -3,12 +3,24 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
-    "dev": "vite",
+    "dev": "concurrently -k -n WEB,API \"vite\" \"./node_modules/.bin/node --watch server/index.mjs\"",
+    "dev:web": "vite",
+    "dev:api": "./node_modules/.bin/node --watch server/index.mjs",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "./node_modules/.bin/node server/index.mjs"
   },
   "dependencies": {
+    "@cursor/sdk": "^1.0.27",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "msedge-tts": "^2.0.7",
+    "multer": "^2.2.0",
+    "pdf-parse": "^2.4.5",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },
@@ -16,6 +28,8 @@
     "@types/react": "^18.2.66",
     "@types/react-dom": "^18.2.22",
     "@vitejs/plugin-react": "^4.2.1",
+    "concurrently": "^10.0.4",
+    "node": "^22.23.2",
     "typescript": "^5.4.5",
     "vite": "^4.5.3"
   }

@@ -20,17 +20,20 @@ import {
 } from './formula'
 import { BREATH_NOTIFY, BREATH_SERVICE, parseBreathNotify, parsePressureLine, samplesFromPacket, samplesInWindow, takePackets, windowStats, type PressureSample } from './signal'
 
-const SENSORS = [
-  { id: 'asm95d', label: 'ASM95D-010' },
-  { id: 'sdp800', label: 'SDP800' },
-  { id: 'bt-asm95d', label: 'ASM95D BreathTrainer' },
-  { id: 'bt-hbp', label: 'HBP5003D BreathTrainer' },
-]
+const LANES = ['serial', 'asm', 'hbp'] as const
+type Lane = (typeof LANES)[number]
+const RECORD_LABEL: Record<Lane, string> = {
+  serial: 'ASM95D-010',
+  asm: '蓝牙 ASM95D',
+  hbp: '蓝牙 HBP5003D',
+}
 
-function breathChannel(sensorId: string): 'asm' | 'hbp' | null {
-  if (sensorId === 'bt-asm95d') return 'asm'
-  if (sensorId === 'bt-hbp') return 'hbp'
-  return null
+function emptyLanes(): Record<Lane, PressureSample[]> {
+  return { serial: [], asm: [], hbp: [] }
+}
+
+function activeLabel(id: 'serial' | 'ble') {
+  return id === 'ble' ? RECORD_LABEL.asm : RECORD_LABEL.serial
 }
 const SYRINGE_ML = 500
 const SYRINGE_LITERS = SYRINGE_ML / 1000
@@ -659,8 +662,13 @@ export function SensorComparePage() {
   const zeroUntilRef = useRef<number | null>(null)
   const zeroSamplesRef = useRef<PressureSample[]>([])
   const onAutoSampleRef = useRef<(sample: PressureSample) => void>(() => {})
-  const readingRef = useRef(false)
-  const closePortRef = useRef<() => void>(() => {})
+  const serialOpenRef = useRef(false)
+  const bleOpenRef = useRef(false)
+  const closeSerialRef = useRef<() => void>(() => {})
+  const closeBleRef = useRef<() => void>(() => {})
+  const laneLiveRef = useRef(emptyLanes())
+  const laneCaptureRef = useRef(emptyLanes())
+  const laneZeroRef = useRef(emptyLanes())
   const finishRef = useRef<(fromTimer: boolean) => void>(() => {})
   const timerRef = useRef<number | null>(null)
   const liveCanvasRef = useRef<HTMLCanvasElement>(null)
@@ -671,9 +679,10 @@ export function SensorComparePage() {
   const nextId = useRef(1)
   const rxBytesRef = useRef(0)
   const lastRawRef = useRef('')
-  const linkKindRef = useRef<'serial' | 'ble' | null>(null)
 
-  const [sensorId, setSensorId] = useState(SENSORS[0].id)
+  const [sensorId, setSensorId] = useState<'serial' | 'ble'>('serial')
+  const [serialOn, setSerialOn] = useState(false)
+  const [bleOn, setBleOn] = useState(false)
   const [sensorCode, setSensorCode] = useState('')
   const [osr, setOsr] = useState('')
   const [direction, setDirection] = useState<Direction>('positive')
@@ -693,6 +702,9 @@ export function SensorComparePage() {
   const [runs, setRuns] = useState<SavedRun[]>([])
   const [latestId, setLatestId] = useState<number | null>(null)
   const [live, setLive] = useState<PressureSample[]>([])
+  const [serialLive, setSerialLive] = useState<PressureSample[]>([])
+  const [asmLive, setAsmLive] = useState<PressureSample[]>([])
+  const [hbpLive, setHbpLive] = useState<PressureSample[]>([])
   const [generated, setGenerated] = useState<GeneratedView | null>(null)
   const [verifications, setVerifications] = useState<Verification[]>([])
   const [rxBytes, setRxBytes] = useState(0)
@@ -701,13 +713,6 @@ export function SensorComparePage() {
   metaRef.current = { sensorId, sensorCode, osr, direction, purpose }
   const limitsRef = useRef(limits)
   limitsRef.current = limits
-
-  useEffect(() => {
-    liveSamplesRef.current = []
-    setLive([])
-    setLastRaw('')
-    lastRawRef.current = ''
-  }, [sensorId])
 
   useEffect(() => {
     const stored = loadRuns()
@@ -719,16 +724,19 @@ export function SensorComparePage() {
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = performance.now()
-      setLive(liveSamplesRef.current.slice())
+      setLive(laneLiveRef.current[metaRef.current.sensorId === 'ble' ? 'asm' : 'serial'].slice())
+      setSerialLive(laneLiveRef.current.serial.slice())
+      setAsmLive(laneLiveRef.current.asm.slice())
+      setHbpLive(laneLiveRef.current.hbp.slice())
       setRxBytes(rxBytesRef.current)
       setLastRaw(lastRawRef.current)
       if (zeroUntilRef.current !== null) setSecondsLeft(Math.max(0, Math.ceil((zeroUntilRef.current - now) / 1000)))
       const canvas = liveCanvasRef.current
       if (!canvas) return
-      const points = samplesInWindow(liveSamplesRef.current, now, WINDOW_MS).map((sample) => ({
-        t: sample.t,
-        y: sample.pressurePa,
-      }))
+      const series = [
+        { color: '#16806e', points: samplesInWindow(laneLiveRef.current.serial, now, WINDOW_MS) },
+        { color: '#2f6fde', points: samplesInWindow(laneLiveRef.current.asm, now, WINDOW_MS) },
+      ]
       const context = canvas.getContext('2d')
       if (!context) return
       const width = canvas.clientWidth
@@ -740,32 +748,37 @@ export function SensorComparePage() {
       context.clearRect(0, 0, width, height)
       context.strokeStyle = '#e7ebe9'
       context.strokeRect(0.5, 0.5, width - 1, height - 1)
-      if (points.length < 2) return
-      let min = Math.min(...points.map((point) => point.y), 0)
-      let max = Math.max(...points.map((point) => point.y), 0)
+      const values = series.flatMap((item) => item.points.map((sample) => sample.pressurePa))
+      if (values.length < 2) return
+      let min = Math.min(...values, 0)
+      let max = Math.max(...values, 0)
       if (max - min < 0.2) {
         min -= 0.1
         max += 0.1
       }
       const xOf = (t: number) => ((t - (now - WINDOW_MS)) / WINDOW_MS) * (width - 16) + 8
       const yOf = (y: number) => height - 8 - ((y - min) / (max - min)) * (height - 16)
-      context.strokeStyle = '#16806e'
-      context.lineWidth = 1.6
-      context.beginPath()
-      points.forEach((point, index) => {
-        const x = xOf(point.t)
-        const y = yOf(point.y)
-        if (index === 0) context.moveTo(x, y)
-        else context.lineTo(x, y)
-      })
-      context.stroke()
+      for (const item of series) {
+        if (item.points.length < 2) continue
+        context.strokeStyle = item.color
+        context.lineWidth = 1.6
+        context.beginPath()
+        item.points.forEach((sample, index) => {
+          const x = xOf(sample.t)
+          const y = yOf(sample.pressurePa)
+          if (index === 0) context.moveTo(x, y)
+          else context.lineTo(x, y)
+        })
+        context.stroke()
+      }
     }, 200)
     return () => window.clearInterval(timer)
   }, [])
 
   useEffect(() => () => {
     if (timerRef.current) window.clearInterval(timerRef.current)
-    closePortRef.current()
+    closeSerialRef.current()
+    closeBleRef.current()
   }, [])
 
   function persist(next: SavedRun[]) {
@@ -792,41 +805,45 @@ export function SensorComparePage() {
     timerRef.current = null
     setListening(false)
     setSecondsLeft(null)
-    const samples = captureRef.current.slice()
+    const meta = metaRef.current
+    const saved: SavedRun[] = []
+    for (const lane of LANES) {
+      const samples = laneCaptureRef.current[lane].slice()
+      laneCaptureRef.current[lane] = []
+      const usable = fromTimer && samples.length > 1
+        ? samples.filter((sample) => sample.t >= samples[0].t + SETTLE_MS)
+        : samples
+      const summary = sampleStats(usable.length >= 5 ? usable : samples)
+      if (!summary) continue
+      saved.push({
+        id: nextId.current,
+        sensorLabel: RECORD_LABEL[lane],
+        sensorCode: meta.sensorCode,
+        osr: meta.osr,
+        direction: meta.direction,
+        purpose: meta.purpose,
+        role: meta.purpose === 'verify' ? 'check' : 'fit',
+        complete: fromTimer,
+        flow: captureFlowRef.current,
+        savedAt: new Date().toISOString(),
+        count: summary.count,
+        meanPa: summary.meanPa,
+        stdPa: summary.stdPa,
+        minPa: summary.minPa,
+        maxPa: summary.maxPa,
+        tempC: summary.tempC,
+        hz: summary.hz,
+        samples,
+      })
+      nextId.current += 1
+    }
     captureRef.current = []
-    const usable = fromTimer && samples.length > 1
-      ? samples.filter((sample) => sample.t >= samples[0].t + SETTLE_MS)
-      : samples
-    const summary = sampleStats(usable.length >= 5 ? usable : samples)
-    if (!summary) {
+    if (!saved.length) {
       if (fromTimer) setError('这 30 秒没有读到压强')
       return
     }
-    const meta = metaRef.current
-    const sensor = SENSORS.find((item) => item.id === meta.sensorId) ?? SENSORS[0]
-    const run: SavedRun = {
-      id: nextId.current,
-      sensorLabel: sensor.label,
-      sensorCode: meta.sensorCode,
-      osr: meta.osr,
-      direction: meta.direction,
-      purpose: meta.purpose,
-      role: meta.purpose === 'verify' ? 'check' : 'fit',
-      complete: fromTimer,
-      flow: captureFlowRef.current,
-      savedAt: new Date().toISOString(),
-      count: summary.count,
-      meanPa: summary.meanPa,
-      stdPa: summary.stdPa,
-      minPa: summary.minPa,
-      maxPa: summary.maxPa,
-      tempC: summary.tempC,
-      hz: summary.hz,
-      samples,
-    }
-    nextId.current += 1
-    persist([...loadRuns().filter((item) => item.id !== run.id), run])
-    setLatestId(run.id)
+    persist([...loadRuns().filter((item) => !saved.some((run) => run.id === item.id)), ...saved])
+    setLatestId(saved[saved.length - 1].id)
     setError(fromTimer ? '' : '上一段不足 30 秒，已标成未完成，不参与拟合')
   }
 
@@ -835,6 +852,7 @@ export function SensorComparePage() {
   function beginCapture(flow: number) {
     captureFlowRef.current = flow
     captureRef.current = []
+    laneCaptureRef.current = emptyLanes()
     capturingRef.current = true
     setListening(true)
     setSecondsLeft(30)
@@ -847,31 +865,32 @@ export function SensorComparePage() {
     }, 200)
   }
 
-  function acceptSample(pressurePa: number, tempC: number | null) {
+  function viewLane(): Lane {
+    return metaRef.current.sensorId === 'ble' ? 'asm' : 'serial'
+  }
+
+  function acceptSample(lane: Lane, pressurePa: number, tempC: number | null) {
     const sample = { t: performance.now(), pressurePa, tempC }
-    const cutoff = sample.t - 20_000
-    const live = liveSamplesRef.current
+    const cutoff = sample.t - 60_000
+    const live = laneLiveRef.current[lane]
     live.push(sample)
-    if (live.length > 2500) liveSamplesRef.current = live.filter((item) => item.t >= cutoff)
-    if (capturingRef.current) captureRef.current.push(sample)
-    onAutoSampleRef.current(sample)
+    if (live.length > 4000) laneLiveRef.current[lane] = live.filter((item) => item.t >= cutoff)
+    if (capturingRef.current) laneCaptureRef.current[lane].push(sample)
+    if (zeroUntilRef.current !== null) laneZeroRef.current[lane].push(sample)
+    if (lane === viewLane()) {
+      liveSamplesRef.current = laneLiveRef.current[lane]
+      captureRef.current = laneCaptureRef.current[lane]
+      onAutoSampleRef.current(sample)
+    }
   }
 
-  function closeLink() {
-    closePortRef.current()
-    closePortRef.current = () => {}
-    linkKindRef.current = null
-  }
-
-  async function ensureLink() {
-    const want = breathChannel(metaRef.current.sensorId) ? 'ble' : 'serial'
-    if (readingRef.current && linkKindRef.current === want) return
-    if (readingRef.current) closeLink()
-    if (want === 'ble') await ensureBle()
+  async function ensureSelected() {
+    if (metaRef.current.sensorId === 'ble') await ensureBle()
     else await ensureSerial()
   }
 
   async function ensureBle() {
+    if (bleOpenRef.current) return
     const bluetooth = (navigator as Navigator & { bluetooth?: BluetoothController }).bluetooth
     if (!bluetooth) throw new Error('这个浏览器没有 Web Bluetooth，请用 Chrome 打开')
     const device = await bluetooth.requestDevice({
@@ -885,52 +904,53 @@ export function SensorComparePage() {
     const characteristic = await service.getCharacteristic(BREATH_NOTIFY)
     const onValue = (event: Event) => {
       const view = (event.target as { value?: DataView } | null)?.value
-      if (!view || !readingRef.current) return
+      if (!view || !bleOpenRef.current) return
       const bytes = new Uint8Array(view.byteLength)
       for (let index = 0; index < view.byteLength; index += 1) bytes[index] = view.getUint8(index)
       rxBytesRef.current += bytes.length
       const parsed = parseBreathNotify(bytes)
-      const channel = breathChannel(metaRef.current.sensorId)
-      if (!parsed || !channel) {
+      if (!parsed) {
         lastRawRef.current = Array.from(bytes.slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join(' ')
         return
       }
       lastRawRef.current = `ASM ${parsed.asmPa.toFixed(3)} Pa · HBP ${parsed.hbpPa.toFixed(3)} Pa`
-      acceptSample(channel === 'hbp' ? parsed.hbpPa : parsed.asmPa, null)
+      acceptSample('asm', parsed.asmPa, null)
+      acceptSample('hbp', parsed.hbpPa, null)
     }
     characteristic.addEventListener('characteristicvaluechanged', onValue)
-    readingRef.current = true
-    linkKindRef.current = 'ble'
+    bleOpenRef.current = true
     await characteristic.startNotifications()
+    setBleOn(true)
     setConnected(true)
     const stop = () => {
-      readingRef.current = false
-      capturingRef.current = false
+      bleOpenRef.current = false
       characteristic.removeEventListener('characteristicvaluechanged', onValue)
       characteristic.stopNotifications().catch(() => {})
       gatt.disconnect()
-      linkKindRef.current = null
-      setConnected(false)
+      closeBleRef.current = () => {}
+      setBleOn(false)
     }
-    closePortRef.current = stop
+    closeBleRef.current = stop
     device.addEventListener('gattserverdisconnected', () => {
-      if (!readingRef.current) return
+      if (!bleOpenRef.current) return
       stop()
-      if (timerRef.current) window.clearInterval(timerRef.current)
-      timerRef.current = null
-      setListening(false)
-      setSecondsLeft(null)
-      strokePaceRef.current = null
-      setStrokePace(null)
-      armedRef.current = false
-      pushingRef.current = false
-      setAutoPhase('idle')
+      if (metaRef.current.sensorId === 'ble' && (capturingRef.current || armedRef.current || pushingRef.current)) {
+        if (timerRef.current) window.clearInterval(timerRef.current)
+        timerRef.current = null
+        setListening(false)
+        setSecondsLeft(null)
+        strokePaceRef.current = null
+        setStrokePace(null)
+        armedRef.current = false
+        pushingRef.current = false
+        setAutoPhase('idle')
+      }
       setError('蓝牙断开了')
     })
   }
 
   async function ensureSerial() {
-    if (readingRef.current) return
+    if (serialOpenRef.current) return
     const serial = (navigator as Navigator & { serial?: SerialController }).serial
     if (!serial) throw new Error('这个浏览器没有 Web Serial，请用 Chrome 打开')
     const granted = await serial.getPorts()
@@ -938,32 +958,31 @@ export function SensorComparePage() {
     if (!port.readable) await port.open({ baudRate: 115200 })
     const reader = port.readable?.getReader()
     if (!reader) throw new Error('串口没有可读数据')
-    readingRef.current = true
-    linkKindRef.current = 'serial'
+    serialOpenRef.current = true
+    setSerialOn(true)
     setConnected(true)
-    closePortRef.current = () => {
-      readingRef.current = false
-      capturingRef.current = false
+    closeSerialRef.current = () => {
+      serialOpenRef.current = false
       reader.cancel().catch(() => {})
       port.close().catch(() => {})
-      linkKindRef.current = null
-      setConnected(false)
+      closeSerialRef.current = () => {}
+      setSerialOn(false)
     }
     const decoder = new TextDecoder()
     let pending = ''
     const binary: number[] = []
     void (async () => {
       try {
-        while (readingRef.current) {
+        while (serialOpenRef.current) {
           const { value, done } = await reader.read()
-          if (done || !readingRef.current) break
+          if (done || !serialOpenRef.current) break
           if (!value) continue
           rxBytesRef.current += value.length
           for (const byte of value) binary.push(byte)
           if (binary.length > 8000) binary.splice(0, binary.length - 4000)
           for (const packet of takePackets(binary)) {
             const parsed = samplesFromPacket(packet)
-            if (parsed) acceptSample(parsed.pressurePa, parsed.tempC)
+            if (parsed) acceptSample('serial', parsed.pressurePa, parsed.tempC)
           }
           pending += decoder.decode(value, { stream: true })
           if (pending.length > 4000) pending = pending.slice(-2000)
@@ -973,18 +992,37 @@ export function SensorComparePage() {
             pending = pending.slice(newline + 1)
             const parsed = parsePressureLine(line)
             if (line.trim()) lastRawRef.current = line.trim().slice(0, 80)
-            if (parsed) acceptSample(parsed.pressurePa, parsed.tempC)
+            if (parsed) acceptSample('serial', parsed.pressurePa, parsed.tempC)
             newline = pending.indexOf('\n')
           }
           const tail = pending.replace(/[^\x20-\x7e]/g, '').trim()
           if (tail) lastRawRef.current = tail.slice(-80)
         }
-        if (readingRef.current) {
-          readingRef.current = false
+        if (serialOpenRef.current) {
+          serialOpenRef.current = false
+          setSerialOn(false)
+          if (metaRef.current.sensorId === 'serial') {
+            capturingRef.current = false
+            if (timerRef.current) window.clearInterval(timerRef.current)
+            timerRef.current = null
+            setListening(false)
+            setSecondsLeft(null)
+            strokePaceRef.current = null
+            setStrokePace(null)
+            armedRef.current = false
+            pushingRef.current = false
+            setAutoPhase('idle')
+          }
+          setError('串口断开了')
+        }
+      } catch (reason) {
+        if (!serialOpenRef.current) return
+        serialOpenRef.current = false
+        setSerialOn(false)
+        if (metaRef.current.sensorId === 'serial') {
           capturingRef.current = false
           if (timerRef.current) window.clearInterval(timerRef.current)
           timerRef.current = null
-          setConnected(false)
           setListening(false)
           setSecondsLeft(null)
           strokePaceRef.current = null
@@ -992,22 +1030,7 @@ export function SensorComparePage() {
           armedRef.current = false
           pushingRef.current = false
           setAutoPhase('idle')
-          setError('串口断开了')
         }
-      } catch (reason) {
-        if (!readingRef.current) return
-        readingRef.current = false
-        capturingRef.current = false
-        if (timerRef.current) window.clearInterval(timerRef.current)
-        timerRef.current = null
-        setConnected(false)
-        setListening(false)
-        setSecondsLeft(null)
-        strokePaceRef.current = null
-        setStrokePace(null)
-        armedRef.current = false
-        pushingRef.current = false
-        setAutoPhase('idle')
         setError(reason instanceof Error ? reason.message : '串口断开了')
       }
     })()
@@ -1025,10 +1048,9 @@ export function SensorComparePage() {
     const summary = sampleStats(samples)
     if (!summary) return null
     const meta = metaRef.current
-    const sensor = SENSORS.find((item) => item.id === meta.sensorId) ?? SENSORS[0]
     return {
       id: nextId.current,
-      sensorLabel: sensor.label,
+      sensorLabel: extra.sensorLabel ?? (meta.sensorId === 'ble' ? RECORD_LABEL.asm : RECORD_LABEL.serial),
       sensorCode: meta.sensorCode,
       osr: meta.osr,
       direction: meta.direction,
@@ -1061,13 +1083,29 @@ export function SensorComparePage() {
       setError('没有检测到完整推动，请重测')
       return
     }
-    const run = runMeta(active, (SYRINGE_LITERS / seconds) * 60, {
+    const flow = (SYRINGE_LITERS / seconds) * 60
+    const selected = viewLane()
+    const run = runMeta(active, flow, {
       pace: pendingStroke.pace,
       auto: true,
       baselinePa: pendingStroke.zero,
+      sensorLabel: RECORD_LABEL[selected],
     })
     if (!run) return
     saveRun(run)
+    const start = active[0].t
+    const end = active[active.length - 1].t
+    for (const lane of LANES) {
+      if (lane === selected) continue
+      const slice = laneLiveRef.current[lane].filter((sample) => sample.t >= start && sample.t <= end)
+      const companion = runMeta(slice, flow, {
+        pace: pendingStroke.pace,
+        auto: true,
+        baselinePa: pendingStroke.zero,
+        sensorLabel: RECORD_LABEL[lane],
+      })
+      if (companion) saveRun(companion)
+    }
     setPendingStroke(null)
     setAutoPhase('idle')
   }
@@ -1089,7 +1127,7 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureLink()
+      await ensureSelected()
       if (capturingRef.current) finish(false)
       strokeBaselineRef.current = zeroRef.current
       strokePaceRef.current = selectedPace
@@ -1124,7 +1162,6 @@ export function SensorComparePage() {
     const spread = coefficients.length && average > 0 ? ((Math.max(...coefficients) - Math.min(...coefficients)) / average) * 100 : null
     const flowPoints = ready.map((run) => ({ id: run.id, flow: signedFlow(run), meanPa: run.meanPa, stdPa: run.stdPa }))
     const meta = metaRef.current
-    const sensor = SENSORS.find((item) => item.id === meta.sensorId) ?? SENSORS[0]
     setError('')
     setVerifications([])
     setGenerated({
@@ -1139,7 +1176,7 @@ export function SensorComparePage() {
       note: `零点锁定，三次积分都按 ${SYRINGE_ML} ml 求平方系数。三次 a 的差异 ${spread === null ? '—' : `${spread.toFixed(1)}%`}。${restMean === null ? '零点来自检测。' : '零点用最近一次静止。'} 靠近零点、小于 3 倍噪声的压强不积分。`,
       rows: rowsFrom(fit, ready, null),
       kind: 'syringe',
-      sensorLabel: sensor.label,
+      sensorLabel: activeLabel(meta.sensorId),
       direction: meta.direction,
     })
   }
@@ -1164,10 +1201,7 @@ export function SensorComparePage() {
   }
 
   function watchAuto(sample: PressureSample) {
-    if (zeroUntilRef.current !== null) {
-      zeroSamplesRef.current.push(sample)
-      if (sample.t >= zeroUntilRef.current) finishZero()
-    }
+    if (zeroUntilRef.current !== null && sample.t >= zeroUntilRef.current) finishZero()
     if (!armedRef.current || zeroRef.current === null) return
     if (capturingRef.current && !pushingRef.current) return
     const zero = zeroRef.current
@@ -1210,32 +1244,42 @@ export function SensorComparePage() {
   function finishZero() {
     if (zeroUntilRef.current === null) return
     zeroUntilRef.current = null
-    const samples = zeroSamplesRef.current.slice()
-    zeroSamplesRef.current = []
     setAutoPhase('idle')
     setSecondsLeft(null)
-    const stats = sampleStats(samples)
-    if (!stats || stats.count < 5) {
+    const selected = viewLane()
+    let selectedStats: ReturnType<typeof sampleStats> = null
+    let selectedSamples: PressureSample[] = []
+    for (const lane of LANES) {
+      const samples = laneZeroRef.current[lane].slice()
+      laneZeroRef.current[lane] = []
+      const stats = sampleStats(samples)
+      if (!stats || stats.count < 5) continue
+      if (lane === selected) {
+        selectedStats = stats
+        selectedSamples = samples
+      }
+      const run = runMeta(samples, 0, { driftPa: stats.driftPa, baselinePa: stats.meanPa, sensorLabel: RECORD_LABEL[lane] })
+      if (run) saveRun(run)
+    }
+    if (!selectedStats) {
       setError('静止时没有读到压强，请再检测一次 0 点')
       return
     }
-    zeroRef.current = stats.meanPa
-    zeroNoiseRef.current = stats.stdPa
+    zeroRef.current = selectedStats.meanPa
+    zeroNoiseRef.current = selectedStats.stdPa
     armedRef.current = false
     pushingRef.current = false
-    setZeroPa(stats.meanPa)
+    setZeroPa(selectedStats.meanPa)
     setZeroReport({
-      mean: stats.meanPa,
-      sd: stats.stdPa,
-      peak: stats.maxPa - stats.minPa,
-      drift: stats.driftPa,
-      hz: stats.hz,
-      count: stats.count,
-      seconds: syringeSeconds(samples),
-      tempC: stats.tempC,
+      mean: selectedStats.meanPa,
+      sd: selectedStats.stdPa,
+      peak: selectedStats.maxPa - selectedStats.minPa,
+      drift: selectedStats.driftPa,
+      hz: selectedStats.hz,
+      count: selectedStats.count,
+      seconds: syringeSeconds(selectedSamples),
+      tempC: selectedStats.tempC,
     })
-    const run = runMeta(samples, 0, { driftPa: stats.driftPa, baselinePa: stats.meanPa })
-    if (run) saveRun(run)
   }
 
   async function detectZero(seconds: number) {
@@ -1245,11 +1289,11 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureLink()
+      await ensureSelected()
       if (capturingRef.current) finish(false)
       armedRef.current = false
       pushingRef.current = false
-      zeroSamplesRef.current = []
+      laneZeroRef.current = emptyLanes()
       zeroUntilRef.current = performance.now() + seconds * 1000
       setAutoPhase('zero')
       setSecondsLeft(seconds)
@@ -1264,7 +1308,7 @@ export function SensorComparePage() {
   }
 
   function generateSyringe() {
-    const sensor = SENSORS.find((item) => item.id === sensorId) ?? SENSORS[0]
+    const sensor = { label: activeLabel(sensorId) }
     const mine = runs.filter((run) => run.sensorLabel === sensor.label && (run.direction ?? 'positive') === direction && run.pace && isComplete(run) && !isVerify(run))
     const strokes = PACES.map((pace) => [...mine].reverse().find((run) => run.pace === pace.id) ?? null)
     if (strokes.some((stroke) => !stroke)) {
@@ -1295,7 +1339,7 @@ export function SensorComparePage() {
     }
     setError('')
     try {
-      await ensureLink()
+      await ensureSelected()
       if (capturingRef.current) finish(false)
       beginCapture(flow)
     } catch (reason) {
@@ -1306,7 +1350,7 @@ export function SensorComparePage() {
   }
 
   function generate() {
-    const sensor = SENSORS.find((item) => item.id === sensorId) ?? SENSORS[0]
+    const sensor = { label: activeLabel(sensorId) }
     const view = buildGenerated(runs, latestId, sensor.label, direction)
     if (!view.scores.length) {
       setError('当前传感器这个方向还没有完整的标定流速点')
@@ -1354,7 +1398,7 @@ export function SensorComparePage() {
       setError('先点生成，有公式之后才能验证')
       return
     }
-    const sensor = SENSORS.find((item) => item.id === sensorId) ?? SENSORS[0]
+    const sensor = { label: activeLabel(sensorId) }
     const reserved = runs.filter((run) => run.sensorLabel === sensor.label && (run.direction ?? 'positive') === direction && isVerify(run) && run.flow !== 0 && isComplete(run) && Number.isFinite(run.meanPa))
     if (!reserved.length) {
       setError('没有独立验证点。采集前把用途改成验证。')
@@ -1408,10 +1452,12 @@ export function SensorComparePage() {
     drawFit(canvas, generated.fit, generated.flowPoints, generated.rest, highlightIds, extras)
   }, [generated, verifications])
 
-  const liveStats = windowStats(samplesInWindow(live, performance.now(), 2000))
-  const liveLast = live[live.length - 1]
+  const serialStats = windowStats(samplesInWindow(serialLive, performance.now(), 2000))
+  const serialLast = serialLive[serialLive.length - 1]
+  const asmLast = asmLive[asmLive.length - 1]
+  const hbpLast = hbpLive[hbpLive.length - 1]
   const typedFlow = flowText.trim() === '' ? null : Number(flowText)
-  const activeSensor = SENSORS.find((item) => item.id === sensorId) ?? SENSORS[0]
+  const activeSensor = { label: activeLabel(sensorId) }
   const canVerify = runs.some((run) => run.sensorLabel === activeSensor.label && (run.direction ?? 'positive') === direction && isVerify(run) && run.flow !== 0 && isComplete(run))
   const coefficientRows = runs.filter((run) => run.pace && isComplete(run) && run.sensorLabel === activeSensor.label && (run.direction ?? 'positive') === direction).map((run) => {
     const zero = run.baselinePa ?? zeroPa ?? run.meanPa
@@ -1430,7 +1476,8 @@ export function SensorComparePage() {
   const coefficientValues = coefficientRows.map((row) => row.a).filter((value): value is number => value !== null)
   const coefficientMean = coefficientValues.length ? coefficientValues.reduce((sum, value) => sum + value, 0) / coefficientValues.length : 0
   const coefficientSpread = coefficientValues.length && coefficientMean > 0 ? ((Math.max(...coefficientValues) - Math.min(...coefficientValues)) / coefficientMean) * 100 : null
-  const comparison = SENSORS.map((sensor) => {
+  const comparison = LANES.map((lane) => {
+    const sensor = { label: RECORD_LABEL[lane] }
     const view = buildGenerated(runs, null, sensor.label, direction)
     const best = view.scores.find((score) => score.kind === view.selected) ?? null
     const zeros = runs.filter((run) => run.sensorLabel === sensor.label && (run.direction ?? 'positive') === direction && run.flow === 0 && !run.pace && isComplete(run))
@@ -1453,7 +1500,7 @@ export function SensorComparePage() {
       <header>
         <div>
           <h1>压强标定</h1>
-          <p>BreathTrainer 同时给出 ASM95D 流量压差和 HBP5003D 口气压差。开发板串口仍是 ASM95D-010，SDP800 可对照。标定和验证、正负差压分开拟合。</p>
+          <p>两台设备同时读。串口是开发板上的 ASM95D-010。蓝牙是 BreathTrainer，里面有 ASM95D 流量压差和 HBP5003D 口气压差。同一次确认会把已经连上的设备都存下来。</p>
         </div>
         <a href="#/">返回训练台</a>
       </header>
@@ -1463,8 +1510,9 @@ export function SensorComparePage() {
             <div className="command">
               <label>
                 传感器
-                <select value={sensorId} onChange={(event) => setSensorId(event.target.value)}>
-                  {SENSORS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                <select value={sensorId} onChange={(event) => setSensorId(event.target.value as 'serial' | 'ble')}>
+                  <option value="serial">串口</option>
+                  <option value="ble">蓝牙</option>
                 </select>
               </label>
               <label>
@@ -1498,11 +1546,13 @@ export function SensorComparePage() {
                   onChange={(event) => setFlowText(event.target.value)}
                 />
               </label>
+              <button type="button" onClick={() => { ensureSerial().catch((reason) => setError(reason instanceof Error ? reason.message : '串口连接失败')) }}>连接串口</button>
+              <button type="button" onClick={() => { ensureBle().catch((reason) => setError(reason instanceof Error ? reason.message : '蓝牙连接失败')) }}>连接蓝牙</button>
               <button type="button" className="primary" onClick={confirm}>确认</button>
               <button type="button" onClick={verify} disabled={!canVerify}>验证</button>
               <button type="button" onClick={() => downloadCsv(runs)} disabled={runs.length === 0}>导出 CSV</button>
-              <span className={connected || listening || autoPhase !== 'idle' ? 'pill on' : 'pill'}>
-                {autoPhase === 'zero' ? `零点检测 ${secondsLeft ?? ''} 秒` : autoPhase === 'armed' ? '等待气流' : autoPhase === 'pushing' ? '推动中' : autoPhase === 'confirm' ? '等待确认行程' : listening ? `剩余 ${secondsLeft ?? 30} 秒` : connected ? '已连接' : '未连接'}
+              <span className={serialOn || bleOn || listening || autoPhase !== 'idle' ? 'pill on' : 'pill'}>
+                {autoPhase === 'zero' ? `零点检测 ${secondsLeft ?? ''} 秒` : autoPhase === 'armed' ? '等待气流' : autoPhase === 'pushing' ? '推动中' : autoPhase === 'confirm' ? '等待确认行程' : listening ? `剩余 ${secondsLeft ?? 30} 秒` : `${serialOn ? '串口已连接' : '串口未连接'} · ${bleOn ? '蓝牙已连接' : '蓝牙未连接'}`}
               </span>
             </div>
             <div className="stroke-row">
@@ -1560,18 +1610,23 @@ export function SensorComparePage() {
           </section>
           <section className="readout">
             <div>
-              <span className="meta">当前压强</span>
-              <b>{format(liveLast?.pressurePa, 3)} <span>Pa</span></b>
+              <span className="meta">串口 ASM95D</span>
+              <b>{format(serialLast?.pressurePa, 3)} <span>Pa</span></b>
+              <p className="meta">{serialOn ? '已连接' : '未连接'} · {format(serialStats?.hz, 1)} Hz · 标准差 {format(serialStats?.stdPa, 3)} Pa</p>
             </div>
             <div>
-              <span className="meta">{typedFlow === 0 ? '这段读数是噪声' : '采样'}</span>
-              <b>{format(liveStats?.stdPa, 3)} <span>Pa 标准差</span></b>
-              <p className="meta">{format(liveStats?.hz, 1)} Hz · {live.length} 点</p>
-              <p className="meta">{connected ? `已收 ${rxBytes} 字节` : breathChannel(sensorId) ? '蓝牙还没连接' : '串口还没打开'}{lastRaw ? ` · ${lastRaw}` : connected && rxBytes === 0 ? ' · 还没有数据' : ''}</p>
+              <span className="meta">蓝牙 ASM95D</span>
+              <b>{format(asmLast?.pressurePa, 3)} <span>Pa</span></b>
+              <p className="meta">HBP5003D {format(hbpLast?.pressurePa, 3)} Pa · {bleOn ? '已连接' : '未连接'}</p>
+              <p className="meta">{lastRaw}</p>
             </div>
           </section>
           <section>
             <h2>这次的压强</h2>
+            <div className="legend">
+              <span><span className="swatch" style={{ background: '#16806e' }} />串口</span>
+              <span><span className="swatch" style={{ background: '#2f6fde' }} />蓝牙 ASM95D</span>
+            </div>
             <canvas ref={liveCanvasRef} />
           </section>
           <section>

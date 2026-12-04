@@ -23,12 +23,12 @@ import { BREATH_NOTIFY, BREATH_SERVICE, parseBreathNotify, parsePressureLine, sa
 const LANES = ['serial', 'asm', 'hbp'] as const
 type Lane = (typeof LANES)[number]
 const RECORD_LABEL: Record<Lane, string> = {
-  serial: 'ASM95D-010',
+  serial: 'SDP800',
   asm: '蓝牙 ASM95D',
   hbp: '蓝牙 HBP5003D',
 }
 const DISPLAY_LABEL: Record<Lane, string> = {
-  serial: '串口 ASM95D-010',
+  serial: '串口 SDP800',
   asm: '蓝牙 ASM95D',
   hbp: '蓝牙 HBP5003D',
 }
@@ -1503,7 +1503,7 @@ export function SensorComparePage() {
       <header>
         <div>
           <h1>压强标定</h1>
-          <p>在「传感器」里选当前要标定的那一只。串口是开发板上的 ASM95D-010。蓝牙 BreathTrainer 里有 ASM95D 和 HBP5003D，两只都能选。两台设备可以同时连着，同一次确认会把已经连上的都存下来。</p>
+          <p>在「传感器」里选当前要标定的那一只。串口是开发板上的 SDP800。蓝牙 BreathTrainer 里有 ASM95D 和 HBP5003D，两只都能选。两台设备可以同时连着，同一次确认会把已经连上的都存下来。</p>
         </div>
         <a href="#/">返回训练台</a>
       </header>
@@ -1612,7 +1612,7 @@ export function SensorComparePage() {
           </section>
           <section className="readout">
             <button type="button" className={sensorId === 'serial' ? 'lane on' : 'lane'} onClick={() => setSensorId('serial')}>
-              <span className="meta">串口 ASM95D-010</span>
+              <span className="meta">串口 SDP800</span>
               <b>{format(serialLast?.pressurePa, 3)} <span>Pa</span></b>
               <p className="meta">{serialOn ? '已连接' : '未连接'} · {format(serialStats?.hz, 1)} Hz</p>
             </button>
@@ -1631,7 +1631,7 @@ export function SensorComparePage() {
           <section>
             <h2>这次的压强</h2>
             <div className="legend">
-              <span><span className="swatch" style={{ background: '#16806e' }} />串口 ASM95D-010</span>
+              <span><span className="swatch" style={{ background: '#16806e' }} />串口 SDP800</span>
               <span><span className="swatch" style={{ background: '#2f6fde' }} />蓝牙 ASM95D</span>
               <span><span className="swatch" style={{ background: '#c47b2b' }} />蓝牙 HBP5003D</span>
             </div>
@@ -1782,7 +1782,7 @@ export function SensorComparePage() {
               <tr><td>验证 RMSE</td>{comparison.map((item) => <td key={item.label}>{format(item.validation, 2)}</td>)}</tr>
             </tbody>
           </table>
-          <p className="note">对照用当前方向各自的完整标定点。OSR 记在每条数据上，原始 ADC 需要固件另外输出，当前串口只有压强和温度。肺波形发生器的参考流量导入还没接上。</p>
+          <p className="note">对照用当前方向各自的完整标定点。OSR 记在每条数据上。串口 SDP800 输出压强和温度。肺波形发生器的参考流量导入还没接上。</p>
         </section>
       </div>
     </div>
